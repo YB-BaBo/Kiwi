@@ -107,7 +107,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--green-mi
 .dropHint{display:none;font-size:12px;color:var(--muted)}
 
 /* ---------- modals ---------- */
-.modal{position:fixed;inset:0;background:rgba(38,45,32,.55);display:flex;align-items:center;justify-content:center;z-index:60;padding:14px}
+.modal{position:fixed;inset:0;background:rgba(38,45,32,.55);display:flex;align-items:center;justify-content:center;z-index:90;padding:14px}
 .modal .card{background:#fff;border-radius:16px;padding:20px;max-width:92vw;text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.22)}
 .modal .card h3{margin:0 0 12px;color:var(--brown)}
 #qrBox svg{width:176px;height:176px}
