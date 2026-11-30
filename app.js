@@ -308,16 +308,27 @@ function boot() {
     this.relayCh = ch;
     ch.on('open', function () { self.markUp('relay'); });
     ch.on('data', function (d) { self.emit('data', d); });
-    ch.on('close', function () { if (self.relayCh === ch) { self.relayCh = null; self.checkDown(); } });
+    ch.on('close', function () {
+      if (self.relayCh === ch) {
+        self.relayCh = null;
+        if (self.active === 'relay') self.active = (self.p2p && self.p2p.open) ? 'p2p' : null;
+        self.checkDown();
+      }
+    });
     ch.on('error', function () {});
     if (ch.open) this.markUp('relay');
   };
   Link.prototype.markUp = function (kind) {
     var was = this.open;
-    if (!this.active) this.active = kind;
-    else if (this.active === 'relay' && kind === 'p2p' && !this.usedRelay) this.active = 'p2p';
+    var prev = this.active;
+    // 中转通道的 open 是“对端已经回探活”的双向确认。它一旦可用就固定走中转，
+    // 避免出现 A 端用直连、B 端用中转的半通状态（移动网络下会表现为只有一个方向能发）。
+    if (!this.active || kind === 'relay') this.active = kind;
     this.open = true;
-    if (!was) { setRoute(this.active); this.emit('open'); }
+    // 首次打通、或从直连升级到中转时都重新发一次 hello/register：
+    // 直连可能“看起来打开了但实际单向不通”，升级后在中转上重新声明一次，
+    // 让对端一定能在可靠的中转通道上收到注册，避免只有单方向能发。
+    if (!was || prev !== this.active) { setRoute(this.active); this.emit('open'); }
   };
   Link.prototype.checkDown = function () {
     if (this.p2p || (this.relayCh && !this.relayCh.closed)) return;
@@ -326,9 +337,12 @@ function boot() {
     this.active = null;
     this.emit('close');
   };
-  // 发送：已经在用中转就一直用中转（保证分片顺序），否则优先直连。
+  // 发送：中转握手完成后优先走中转（双向确认、最稳），只有中转还没就绪时才用直连；
+  // 这样两端选路一致，不会因为各自最先连上的路线不同而出现单向传输。
   Link.prototype.send = function (data) {
-    if (this.active === 'relay' && this.relayCh && !this.relayCh.closed) { this.relayCh.send(data); return; }
+    // 只要中转握手完成，就优先使用它。P2P 只作为还没有可用中转时的快速路径；
+    // 这样两端不会因为各自最先连上的路线不同而出现单向传输。
+    if (this.relayCh && !this.relayCh.closed && this.relayCh.open) { this.usedRelay = true; this.relayCh.send(data); return; }
     if (this.p2p && this.p2p.open) { this.p2p.send(data); return; }
     if (this.relayCh && !this.relayCh.closed) { this.usedRelay = true; this.relayCh.send(data); return; }
     throw new Error('通道已关闭');
@@ -493,11 +507,7 @@ function boot() {
     if (t && t.getAttribute && t.getAttribute('data-trust-guest')) {
       toggleHostTrustGuest(t.getAttribute('data-trust-guest'));
     }
-    if (t && t.classList && t.classList.contains('copyBtn')) {
-      var u = t.getAttribute('data-copy');
-      if (navigator.clipboard) navigator.clipboard.writeText(u);
-      t.textContent = '已复制';
-    }
+
   });
   function toggleHostTrustGuest(id) {
     var map = getHostTrustedGuests();
@@ -567,10 +577,19 @@ function boot() {
     return wrap;
   }
   function linkify(text) {
-    var esc = escapeHtml(text);
-    return esc.replace(/https?:\/\/[^\s&lt;&gt;"']+/g, function (u) {
-      return '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a> <button data-copy="' + u + '" class="copyBtn small ghost">复制链接</button>';
-    });
+    // Split first, then escape each piece. Matching after escapeHtml() used to stop
+    // at the "l"/"t" characters inside "&lt;", truncating URLs and mixing the tail
+    // into the message after an injected copy button.
+    return String(text == null ? '' : text)
+      .split(/(https?:\/\/[A-Za-z0-9\-._~:\/?#\[\]@!$&()*+,;=%]+)/g)
+      .map(function (part) {
+        if (/^https?:\/\//.test(part)) {
+          var safe = escapeHtml(part);
+          return '<a href="' + safe + '" target="_blank" rel="noopener noreferrer">' + safe + '</a>';
+        }
+        return escapeHtml(part);
+      })
+      .join('');
   }
 
   // ----- UI: transfer progress -----
