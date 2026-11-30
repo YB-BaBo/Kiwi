@@ -216,6 +216,222 @@ function boot() {
   var guestInfo = null;    // join payload of the room we are a guest in
   var lastOfflineRooms = {}; // room -> true, remembered so the trusted card keeps its 离线 badge across re-renders
 
+  // ----- 聊天模式（新版）：登录方式 + 聊天列表 + 本地记录 -----
+  // 登录方式在打开页面时选定（临时登录 / 账号登录），会话内不切换，想换只能退出重选。
+  // 聊天列表与每个聊天的记录都存在本机浏览器里，不随登录方式改变：
+  // 临时登录进来，也能查到永久账号开的群聊记录。
+  var loginMode = sessionStorage.getItem('kiwi_login_mode') || null; // 'temp' | 'account'
+  var currentChat = null;   // 当前打开的聊天（kiwi_chats 里的一条）；在聊天列表页时为 null
+  var profileForAccount = false; // 资料弹窗是否处于「创建永久账号」模式
+
+  function getAccount() { return loadJSON('kiwi_account', null); }
+  function hasAccount() { return !!getAccount(); }
+  function getChats() { return loadJSON('kiwi_chats', []); }
+  function saveChats(list) { try { localStorage.setItem('kiwi_chats', JSON.stringify(list)); } catch (e) {} }
+  function findChat(chatId) { return getChats().filter(function (c) { return c.chatId === chatId; })[0] || null; }
+  function findChatByRoom(roomCode) { return getChats().filter(function (c) { return c.room === roomCode; })[0] || null; }
+  function putChat(chat) {
+    var list = getChats().filter(function (c) { return c.chatId !== chat.chatId; });
+    list.push(chat); saveChats(list);
+    if (currentChat && currentChat.chatId === chat.chatId) currentChat = chat;
+    return chat;
+  }
+  function newChatId() { return 'c-' + Date.now() + '-' + randomCode(4, 'abcdefghijklmnopqrstuvwxyz0123456789'); }
+  function nextChatName() {
+    var n = parseInt(localStorage.getItem('kiwi_chat_seq') || '0', 10) + 1;
+    try { localStorage.setItem('kiwi_chat_seq', String(n)); } catch (e) {}
+    return '群聊' + n;
+  }
+  function histKey(chatId) { return 'kiwi_hist_' + chatId; }
+  function loadHistory(chatId) { return loadJSON(histKey(chatId), []); }
+  function slimFrom(d) { return d ? { deviceId: d.deviceId, name: d.name, icon: d.icon, color: d.color, platform: d.platform, avatarImg: d.avatarImg || null } : null; }
+  // 记录只存「记录本身」：文字 + 文件条目（名/大小/类型），不存文件本体，条目过期失效即可。
+  function recordHistory(entry) {
+    if (!currentChat) return;
+    var h = loadHistory(currentChat.chatId);
+    h.push(entry);
+    if (h.length > 400) h = h.slice(h.length - 400);
+    try { localStorage.setItem(histKey(currentChat.chatId), JSON.stringify(h)); }
+    catch (e) { try { localStorage.setItem(histKey(currentChat.chatId), JSON.stringify(h.slice(h.length - 120))); } catch (e2) {} }
+    currentChat.lastTs = entry.ts || Date.now();
+    currentChat.lastPreview = entry.k === 'text' ? String(entry.text || '').slice(0, 60) : ('📄 ' + (entry.name || '文件'));
+    putChat(currentChat);
+    document.body.classList.add('hasHistory');
+  }
+
+  function teardownSession() {
+    cancelAutoProbe();
+    if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
+    stopRelay();
+    links = {}; conns = {}; connDevice = {};
+    roster = {}; roster[deviceId] = publicMe();
+    guestInfo = null; currentHostPeerId = null; isHost = false; room = null; secret = null;
+    guestAnnounced = false; relayOnly = false;
+    document.body.classList.remove('hasPeers');
+  }
+  function openChat(chat) {
+    if (!chat) return;
+    currentChat = chat;
+    teardownSession();
+    document.body.classList.remove('screen-home'); document.body.classList.add('screen-chat');
+    $('chatHome').classList.add('hidden'); $('chatBar').classList.remove('hidden');
+    $('btnBackHome').classList.remove('hidden'); $('btnAddDevice').classList.remove('hidden');
+    $('devicePanel').classList.remove('hidden'); $('joinSection').classList.remove('hidden');
+    $('messages').innerHTML = '';
+    renderChatHeader();
+    renderHistory(chat);
+    document.body.classList.toggle('hasHistory', loadHistory(chat.chatId).length > 0);
+    renderRoster();
+    closeDrawer();
+    if (chat.role === 'host') becomeHost({ room: chat.room, secret: chat.secret }, false);
+    else joinRoom({ room: chat.room, secret: chat.secret, hostPeerId: chat.hostPeerId || hostPeerIdForRoom(chat.room), viaQR: true }, { viaTrust: true });
+  }
+  function goHome() {
+    currentChat = null;
+    teardownSession();
+    document.body.classList.remove('screen-chat'); document.body.classList.add('screen-home');
+    document.body.classList.remove('hasHistory');
+    $('chatBar').classList.add('hidden'); $('chatHome').classList.remove('hidden');
+    $('btnBackHome').classList.add('hidden'); $('btnAddDevice').classList.add('hidden');
+    $('devicePanel').classList.add('hidden'); $('joinSection').classList.add('hidden');
+    $('joinBanner').classList.add('hidden'); $('hostHero').classList.add('hidden');
+    $('messages').innerHTML = '';
+    renderChatList();
+    setStatus(loginMode === 'account' ? '永久账号 · 点一个聊天进入，或创建新聊天' : '临时账号 · 点一个聊天进入，或创建新聊天');
+    closeDrawer();
+  }
+  function renderChatHeader() {
+    if (!currentChat) return;
+    $('chatTitle').textContent = currentChat.name || '群聊';
+    $('chatMeta').textContent = (currentChat.role === 'host' ? '我创建的' : '我加入的') + ' · 连接码 ' + currentChat.room;
+  }
+  function fmtListTime(ts) {
+    if (!ts) return '';
+    var d = new Date(ts);
+    if (d.toDateString() === new Date().toDateString()) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return (d.getMonth() + 1) + '/' + d.getDate();
+  }
+  function renderChatList() {
+    var list = getChats().slice().sort(function (a, b) { return (b.lastTs || b.createdAt || 0) - (a.lastTs || a.createdAt || 0); });
+    var ul = $('chatList'); if (!ul) return;
+    ul.innerHTML = '';
+    $('chatListEmpty').style.display = list.length ? 'none' : '';
+    list.forEach(function (c) {
+      var li = document.createElement('li');
+      li.className = 'chatItem';
+      li.innerHTML = '<span class="avatar chatAvatar" style="background:' + colorFromId(c.room) + '">💬</span>' +
+        '<span class="chatMain"><span class="chatNameRow"><b>' + escapeHtml(c.name || '群聊') + '</b><span class="chatTime">' + fmtListTime(c.lastTs || c.createdAt) + '</span></span>' +
+        '<span class="chatPreview">' + escapeHtml(c.lastPreview || (c.role === 'host' ? '我创建的聊天' : '我加入的聊天')) + '</span></span>' +
+        '<button class="ghost small danger" data-del-chat="' + escapeHtml(c.chatId) + '">删除</button>';
+      li.addEventListener('click', function (e) {
+        if (e.target && e.target.getAttribute && e.target.getAttribute('data-del-chat')) return;
+        var fresh = findChat(c.chatId); if (fresh) openChat(fresh);
+      });
+      ul.appendChild(li);
+    });
+  }
+  document.addEventListener('click', function (e) {
+    var t = e.target; if (!t || !t.getAttribute) return;
+    var del = t.getAttribute('data-del-chat');
+    if (!del) return;
+    var c = findChat(del); if (!c) return;
+    if (!confirm('删除聊天「' + (c.name || '群聊') + '」和它的全部记录？')) return;
+    saveChats(getChats().filter(function (x) { return x.chatId !== del; }));
+    try { localStorage.removeItem(histKey(del)); } catch (e2) {}
+    if (currentChat && currentChat.chatId === del) goHome(); else renderChatList();
+  });
+  function renderHistory(chat) {
+    var pending = {};
+    outbox.forEach(function (it) { if (it.chatId === chat.chatId) pending[it.msgId] = it; });
+    loadHistory(chat.chatId).forEach(function (e) {
+      if (e.k === 'text') {
+        if (pending[e.msgId]) return; // 还没送达的那条在下面单独渲染，带未送达标记，避免重复
+        addMsg({ text: e.text, from: e.from || me, ts: e.ts, mine: !!e.mine, history: true });
+      } else if (e.k === 'file') {
+        addMsg({ from: e.from || me, ts: e.ts, mine: !!e.mine, history: true, file: { name: e.name, size: e.size, isImage: (e.mime || '').indexOf('image/') === 0, url: null } });
+      }
+    });
+    outbox.forEach(function (it) {
+      if (it.chatId !== chat.chatId || it.el) return;
+      it.el = addMsg({ text: it.text, from: me, ts: it.ts, mine: true });
+      renderOutboxTag(it);
+    });
+    var m = $('messages'); m.scrollTop = m.scrollHeight;
+  }
+  function createChat() {
+    var roomCode = randomCode(8);
+    var chat = { chatId: newChatId(), name: nextChatName(), room: roomCode, secret: randomCode(16, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'), hostPeerId: hostPeerIdForRoom(roomCode), role: 'host', account: loginMode === 'account', createdAt: Date.now(), lastTs: Date.now(), lastPreview: '' };
+    putChat(chat);
+    openChat(chat);
+  }
+  function requestJoin(info) {
+    if (!info || !info.room) return;
+    var chat = findChatByRoom(info.room);
+    if (chat) {
+      if (info.secret) chat.secret = info.secret;
+      if (info.hostPeerId) chat.hostPeerId = info.hostPeerId;
+      putChat(chat);
+    } else {
+      chat = { chatId: newChatId(), name: '连接 ' + info.room, room: info.room, secret: info.secret || '', hostPeerId: info.hostPeerId || hostPeerIdForRoom(info.room), role: 'guest', account: false, createdAt: Date.now(), lastTs: Date.now(), lastPreview: '' };
+      putChat(chat);
+    }
+    openChat(chat);
+  }
+  // ----- 聊天改名：聊天里任何人都能改，改了广播给所有人 -----
+  function applyChatName(roomCode, name, broadcast) {
+    var c = findChatByRoom(roomCode);
+    if (c && c.name !== name) { c.name = name; putChat(c); }
+    if (currentChat && currentChat.room === roomCode) { currentChat.name = name; renderChatHeader(); }
+    if (broadcast) Object.keys(conns).forEach(function (pid) { var cn = conns[pid]; if (cn.open) { try { cn.send({ kind: 'chat-name', name: name, room: roomCode }); } catch (e) {} } });
+  }
+  function renameCurrentChat() {
+    if (!currentChat) return;
+    var n = prompt('给这个聊天起个名字（聊天里任何人都能改）', currentChat.name || '');
+    if (n == null) return;
+    n = n.trim(); if (!n) return;
+    applyChatName(currentChat.room, n, true);
+  }
+  function onChatName(data) {
+    if (!data || !data.name || !data.room) return;
+    applyChatName(data.room, data.name, false);
+  }
+  // ----- 开始页 / 账号 -----
+  function refreshStartScreen() { $('btnAccountLogin').textContent = hasAccount() ? '用旧账号登录' : '创建永久账号'; }
+  function showStartScreen() {
+    refreshStartScreen();
+    document.body.classList.add('screen-start'); document.body.classList.remove('screen-home'); document.body.classList.remove('screen-chat');
+    $('startScreen').classList.remove('hidden');
+  }
+  function enterApp() {
+    $('startScreen').classList.add('hidden');
+    document.body.classList.remove('screen-start');
+    renderSelf();
+    if (loginMode === 'account') ensureAccountHomeChat();
+    goHome();
+  }
+  function ensureAccountHomeChat() {
+    var mine = getChats().filter(function (c) { return c.role === 'host' && c.account; });
+    if (mine.length) return;
+    var roomCode = randomCode(8);
+    putChat({ chatId: newChatId(), name: nextChatName(), room: roomCode, secret: randomCode(16, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'), hostPeerId: hostPeerIdForRoom(roomCode), role: 'host', account: true, createdAt: Date.now(), lastTs: Date.now(), lastPreview: '' });
+  }
+  function migrateLegacy() {
+    // 旧版「记住此设备」的固定连接 → 永久账号的默认聊天（固定二维码 α 不变，印出去的码继续可用）
+    var pinned = null;
+    try { pinned = getHostChannel(); } catch (e) {}
+    if (pinned && pinned.room) {
+      if (!findChatByRoom(pinned.room)) {
+        putChat({ chatId: newChatId(), name: nextChatName(), room: pinned.room, secret: pinned.secret, hostPeerId: hostPeerIdForRoom(pinned.room), role: 'host', account: true, createdAt: Date.now(), lastTs: Date.now(), lastPreview: '' });
+        if (!getAccount()) { try { localStorage.setItem('kiwi_account', JSON.stringify({ createdAt: Date.now(), migrated: true })); } catch (e) {} }
+      }
+      setHostChannel(null);
+    }
+    // 旧版信任过的主机 → 聊天列表里「我加入的聊天」
+    getTrustedHosts().forEach(function (h) {
+      if (!findChatByRoom(h.room)) putChat({ chatId: newChatId(), name: h.hostLabel || ('连接 ' + h.room), room: h.room, secret: h.secret, hostPeerId: h.hostPeerId || hostPeerIdForRoom(h.room), role: 'guest', account: false, createdAt: h.savedAt || Date.now(), lastTs: h.savedAt || Date.now(), lastPreview: '' });
+    });
+  }
+
   function setStatus(t) { $('connStatus').textContent = t; }
   function publicMe() { return { deviceId: me.deviceId, name: me.name, platform: me.platform, icon: me.icon, color: me.color, peerId: me.peerId, online: true, avatarImg: me.avatarImg || null }; }
 
@@ -470,6 +686,7 @@ function boot() {
   function renderSelf() {
     $('selfAvatar').innerHTML = avatarHtml(me, true);
     $('selfNameText').innerHTML = '<b>' + escapeHtml(me.name) + '</b><span class="selfPlat">' + escapeHtml(me.platform) + ' · 本机</span>';
+    var mt = $('selfModeTag'); if (mt) mt.textContent = loginMode === 'account' ? '永久账号' : '临时账号';
   }
   function renderRoster() {
     var list = $('deviceList'); list.innerHTML = '';
@@ -523,38 +740,6 @@ function boot() {
     hostBroadcastRoster();
   }
 
-  // ----- UI: trusted hosts card (guest side) -----
-  function renderTrustedCard(offlineRooms) {
-    var list = getTrustedHosts();
-    var card = $('trustedCard');
-    if (offlineRooms) lastOfflineRooms = offlineRooms;
-    offlineRooms = lastOfflineRooms;
-    if (!list.length) { card.classList.add('hidden'); return; }
-    if (guestInfo) { card.classList.add('hidden'); return; } // while connected as guest, the join banner covers trust controls
-    card.classList.remove('hidden');
-    var ul = $('trustedList'); ul.innerHTML = '';
-    list.forEach(function (h) {
-      var li = document.createElement('li');
-      var off = offlineRooms && offlineRooms[h.room];
-      li.innerHTML = '<span class="avatar" style="background:' + colorFromId(h.room) + '">🥝</span><b>' + escapeHtml(h.hostLabel || ('连接 ' + h.room)) + '</b><span>通道 ' + escapeHtml(h.room) + '</span>' +
-        (off ? '<span class="offTag">对方未打开页面</span>' : '') +
-        '<button class="ghost small" data-reconnect="' + escapeHtml(h.room) + '">重连</button>' +
-        '<button class="ghost small danger" data-forget="' + escapeHtml(h.room) + '">忘记此设备</button>';
-      ul.appendChild(li);
-    });
-  }
-  document.addEventListener('click', function (e) {
-    var t = e.target;
-    if (!t || !t.getAttribute) return;
-    var rc = t.getAttribute('data-reconnect');
-    if (rc) {
-      var h = getTrustedHosts().filter(function (x) { return x.room === rc; })[0];
-      if (h) { setStatus('正在重连 ' + (h.hostLabel || rc) + '…'); joinRoom({ room: h.room, secret: h.secret, hostPeerId: h.hostPeerId, viaQR: true }, { viaTrust: true }); }
-    }
-    var fg = t.getAttribute('data-forget');
-    if (fg) { removeTrustedHost(fg); renderTrustedCard(); setStatus('已忘记该信任设备，下次连接需要重新扫码'); }
-  });
-
   // ----- UI: messages -----
   function addMsg(opts) {
     var wrap = document.createElement('div');
@@ -569,6 +754,7 @@ function boot() {
       if (f.isImage && f.url) body += '<img class="preview" src="' + f.url + '">';
       body += '<div>📄 ' + escapeHtml(f.name) + '（' + fmtSize(f.size) + '）</div>';
       if (f.url) body += '<a class="dl" href="' + f.url + '" download="' + escapeHtml(f.name) + '">⬇ 下载 / 保存</a>';
+      else if (opts.history) body += '<div class="hint">仅保留记录，文件未保存</div>';
       else body += '<div class="hint">接收中…</div>';
     }
     wrap.innerHTML = '<div class="meta">' + meta + '</div>' + body;
@@ -709,6 +895,7 @@ function boot() {
     switch (data.kind) {
       case 'register': if (isHost) hostHandleRegister(conn, data); break;
       case 'roster': applyRoster(data.devices); break;
+      case 'chat-name': onChatName(data); break;
       case 'hello':
         if (data.device) { connDevice[conn.peer] = data.device.deviceId; if (!roster[data.device.deviceId]) { roster[data.device.deviceId] = data.device; renderRoster(); } flushForDevice(data.device.deviceId); }
         break;
@@ -737,6 +924,7 @@ function boot() {
     connDevice[conn.peer] = d.deviceId;
     hostBroadcastRoster();
     renderRoster();
+    if (currentChat) { try { conn.send({ kind: 'chat-name', name: currentChat.name, room: room }); } catch (e) {} }
     flushForDevice(d.deviceId);
   }
   function hostBroadcastRoster() {
@@ -765,9 +953,10 @@ function boot() {
     try { conn.send({ kind: 'ack', msgId: data.msgId, deviceId: deviceId }); } catch (e) {}
     if (seen[data.msgId]) return; seen[data.msgId] = 1;
     addMsg({ text: data.text, from: data.from, ts: data.ts, mine: data.from && data.from.deviceId === deviceId });
+    recordHistory({ k: 'text', msgId: data.msgId, text: data.text, from: slimFrom(data.from), ts: data.ts, mine: !!(data.from && data.from.deviceId === deviceId) });
   }
   function saveOutbox() {
-    try { localStorage.setItem('kiwi_outbox', JSON.stringify(outbox.map(function (it) { return { msgId: it.msgId, text: it.text, ts: it.ts, target: it.target, pendingFor: Object.keys(it.pendingFor) }; }))); } catch (e) {}
+    try { localStorage.setItem('kiwi_outbox', JSON.stringify(outbox.map(function (it) { return { msgId: it.msgId, text: it.text, ts: it.ts, target: it.target, chatId: it.chatId || null, pendingFor: Object.keys(it.pendingFor) }; }))); } catch (e) {}
   }
   function renderOutboxTag(item) {
     if (!item.el) return;
@@ -819,12 +1008,10 @@ function boot() {
     loadJSON('kiwi_outbox', []).forEach(function (s) {
       if (!s || !s.msgId || seen[s.msgId]) return;
       seen[s.msgId] = 1;
-      var item = { msgId: s.msgId, text: s.text, ts: s.ts, target: s.target, pendingFor: {}, payload: { kind: 'text', msgId: s.msgId, text: s.text, from: publicMe(), ts: s.ts }, el: null };
+      var item = { msgId: s.msgId, text: s.text, ts: s.ts, target: s.target, chatId: s.chatId || null, pendingFor: {}, payload: { kind: 'text', msgId: s.msgId, text: s.text, from: publicMe(), ts: s.ts }, el: null };
       (s.pendingFor || []).forEach(function (id) { item.pendingFor[id] = true; });
       if (!Object.keys(item.pendingFor).length) return;
-      item.el = addMsg({ text: s.text, from: me, ts: s.ts, mine: true });
-      outbox.push(item);
-      renderOutboxTag(item);
+      outbox.push(item); // 不直接渲染：打开对应聊天时由 renderHistory 带未送达标记渲染
     });
   }
   async function sendText() {
@@ -835,12 +1022,13 @@ function boot() {
     var payload = { kind: 'text', msgId: 'm-' + Date.now() + '-' + randomCode(4, 'abcdefghijklmnopqrstuvwxyz0123456789'), text: text, from: publicMe(), ts: Date.now() };
     seen[payload.msgId] = 1;
     var wrap = addMsg({ text: text, from: me, ts: payload.ts, mine: true });
+    recordHistory({ k: 'text', msgId: payload.msgId, text: text, from: slimFrom(me), ts: payload.ts, mine: true });
     $('textInput').value = '';
     var recipients = [];
     if (target === 'ALL') { Object.keys(roster).forEach(function (id) { if (id !== deviceId) recipients.push(id); }); }
     else recipients = [target];
     if (!recipients.length) { setStatus('还没有其他设备：对方打开页面加入过一次后，即使它离线，你也可以先发，文字会存着等它上线'); return; }
-    var item = { msgId: payload.msgId, text: text, ts: payload.ts, target: target, pendingFor: {}, payload: payload, el: wrap };
+    var item = { msgId: payload.msgId, text: text, ts: payload.ts, target: target, chatId: currentChat ? currentChat.chatId : null, pendingFor: {}, payload: payload, el: wrap };
     recipients.forEach(function (id) { item.pendingFor[id] = true; });
     outbox.push(item); saveOutbox(); renderOutboxTag(item);
     recipients.forEach(function (id) { tryDeliverText(item, id); });
@@ -950,7 +1138,9 @@ function boot() {
     else recipients = [target];
     if (!recipients.length) { alert('还没有其他设备。对方打开 Kiwi 页面加入过一次后，即使它暂时离线，你也可以在设备列表里先选它发送，文件会等它上线后自动发过去。'); return; }
     for (var k = 0; k < files.length; k++) {
-      addMsg({ from: me, mine: true, ts: Date.now(), file: { name: files[k].name, size: files[k].size, isImage: (files[k].type || '').indexOf('image/') === 0, url: URL.createObjectURL(files[k]) } });
+      var fts = Date.now();
+      addMsg({ from: me, mine: true, ts: fts, file: { name: files[k].name, size: files[k].size, isImage: (files[k].type || '').indexOf('image/') === 0, url: URL.createObjectURL(files[k]) } });
+      recordHistory({ k: 'file', name: files[k].name, size: files[k].size, mime: files[k].type || '', from: slimFrom(me), ts: fts, mine: true });
     }
     recipients.forEach(function (rid) {
       var label = (roster[rid] && roster[rid].name) || '设备';
@@ -992,6 +1182,7 @@ function boot() {
     var url = URL.createObjectURL(blob);
     st.ui.done('已接收 ✔');
     addMsg({ from: st.meta.from, ts: st.meta.ts, mine: false, file: { name: st.meta.name, size: st.meta.size, isImage: (st.meta.mime || '').indexOf('image/') === 0, url: url } });
+    recordHistory({ k: 'file', name: st.meta.name, size: st.meta.size, mime: st.meta.mime || '', from: slimFrom(st.meta.from), ts: st.meta.ts, mine: false });
     updateWakeLock();
   }
   function cancelRecv(conn) {
@@ -1018,10 +1209,8 @@ function boot() {
       $('hostHero').classList.remove('hidden');
       $('joinBanner').classList.add('hidden');
       renderHero();
-      renderTrustedCard();
     } else {
       $('hostHero').classList.add('hidden');
-      $('trustedCard').classList.add('hidden');
       showJoinBanner();
     }
   }
@@ -1031,15 +1220,13 @@ function boot() {
     $('heroQrBox').innerHTML = qr.createSvgTag({ cellSize: 5, margin: 10, scalable: true });
     $('heroRoomCode').textContent = room;
     $('heroJoinUrl').textContent = joinUrl();
-    $('heroSessionType').textContent = rememberChannel ? '已记住连接（信任）' : '临时会话（关页面即失效）';
-    $('chkRememberChannel').checked = rememberChannel;
+    $('heroSessionType').textContent = currentChat ? (currentChat.account ? '永久账号的聊天' : '聊天代码固定') : '';
   }
   function becomeHost(channel, persisted) {
     isHost = true; guestInfo = null; currentHostPeerId = null;
-    rememberChannel = !!persisted;
+    rememberChannel = !!(currentChat && currentChat.account);
     if (channel && channel.room) { room = channel.room; secret = channel.secret; }
     else { room = randomCode(8); secret = randomCode(16, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'); }
-    if (rememberChannel) setHostChannel({ room: room, secret: secret });
     sessionStorage.setItem('kiwi_temp_host', JSON.stringify({ room: room, secret: secret }));
     // Preload trusted guests as offline roster entries (they grey in when away).
     roster = {}; roster[deviceId] = publicMe();
@@ -1111,7 +1298,7 @@ function boot() {
       ensureRelay(); // 两端都尽早订阅中转频道，直连失败时能立刻接上
       if (roster[deviceId]) roster[deviceId].peerId = id; else roster[deviceId] = publicMe();
       enterRoomUI(); renderSelf(); renderRoster();
-      if (isHost) setStatus(rememberChannel ? '已记住连接已打开，扫码过的信任设备可直接重连' : '临时连接已打开，等其他设备扫码加入');
+      if (isHost) setStatus('聊天已打开，等其他设备扫码加入');
       else {
         guestDialTries = 0;
         dialHost();
@@ -1154,14 +1341,20 @@ function boot() {
     });
   }
   function regenerate() {
-    var keepRemember = rememberChannel;
+    if (!currentChat || currentChat.role !== 'host') return;
     sessionStorage.removeItem('kiwi_temp_host');
     if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
-    seen = {}; recvTransfers = {}; recvByPeer = {}; sendQueues = {};
+    recvTransfers = {}; recvByPeer = {}; sendQueues = {};
     Object.keys(resumeWaiters).forEach(function (k) { try { resumeWaiters[k](-1); } catch (e) {} }); resumeWaiters = {};
     Object.keys(outTransfers).forEach(function (k) { outTransfers[k].ui.done('已取消'); }); outTransfers = {};
-    becomeHost(null, keepRemember);
-    setStatus('已结束旧会话，生成了新二维码。之前扫过旧码的临时设备需要重新扫码。');
+    currentChat.room = randomCode(8);
+    currentChat.secret = randomCode(16, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789');
+    currentChat.hostPeerId = hostPeerIdForRoom(currentChat.room);
+    putChat(currentChat);
+    teardownSession();
+    renderChatHeader();
+    becomeHost({ room: currentChat.room, secret: currentChat.secret }, false);
+    setStatus('已换新二维码：旧码失效，别人需要用新码重新加入这个聊天（记录还在）。');
   }
   function leaveToHome() {
     sessionStorage.setItem('kiwi_skip_autoprobe', '1'); // don't instantly re-join the room we just left
@@ -1182,53 +1375,26 @@ function boot() {
   function showJoinBanner() {
     $('joinBanner').classList.remove('hidden');
     $('joinBannerText').textContent = '正在连接到：' + hostLabelForCurrentRoom(); // applyRoster flips this to 你已连接到 once the host answers
-    $('chkTrustHost').checked = guestInfo ? isTrustedHost(guestInfo.room) : false;
-    $('btnForgetHost').classList.toggle('hidden', !(guestInfo && isTrustedHost(guestInfo.room)));
   }
   function updateTrustBannerLabel() {
     if (!guestInfo) return;
     $('joinBannerText').textContent = '你已连接到：' + hostLabelForCurrentRoom();
-    if ($('chkTrustHost').checked) {
-      // Keep the saved label fresh with the host's current device name.
-      upsertTrustedHost(guestInfo, hostLabelForCurrentRoom());
-    }
   }
 
-  // ----- Auto-reconnect probe to the most recent trusted host -----
-  function tryAutoReconnect() {
-    var list = getTrustedHosts();
-    if (!list.length) { becomeHostFromStorage(); return; }
-    var h = list[0];
-    // joinRoom() cancels any existing probe first, so arm the probe AFTER calling it
-    // (peer events are async, so the probe is in place before any success/failure lands).
-    joinRoom({ room: h.room, secret: h.secret, hostPeerId: h.hostPeerId, viaQR: true }, { viaTrust: true });
-    autoProbe = { room: h.room, timer: setTimeout(autoProbeFail, 9000) };
-    $('reconnectBar').classList.remove('hidden');
-    $('reconnectText').textContent = '正在重连「' + (h.hostLabel || h.room) + '」…';
-  }
-  function cancelAutoProbe() { if (autoProbe) { clearTimeout(autoProbe.timer); autoProbe = null; } $('reconnectBar').classList.add('hidden'); }
+  // ----- 旧版「开机自动探测信任主机」已并入聊天列表：加入过的聊天都在列表里，点开即重连 -----
+  function tryAutoReconnect() { /* 不再开机自动加入，改由聊天列表点开 */ }
+  function cancelAutoProbe() { if (autoProbe) { clearTimeout(autoProbe.timer); autoProbe = null; } var rb = $('reconnectBar'); if (rb) rb.classList.add('hidden'); }
   function autoProbeSuccess() {
     guestAnnounced = true;
     cancelAutoProbe();
     setStatus('已自动重连到信任设备，不用扫码 ✔');
   }
   function autoProbeFail() {
-    var failedRoom = autoProbe ? autoProbe.room : null;
     cancelAutoProbe();
-    if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
-    guestInfo = null;
-    becomeHostFromStorage();
-    var off = {}; if (failedRoom) off[failedRoom] = true;
-    renderTrustedCard(off);
-    setStatus('信任设备未打开页面，已打开你自己的二维码；对方打开页面后点「重连」即可');
+    if (currentChat) openChat(currentChat);
   }
   function becomeHostFromStorage() {
-    var pinned = getHostChannel();
-    if (pinned && pinned.room) { becomeHost(pinned, true); return; }
-    var temp = null;
-    try { temp = JSON.parse(sessionStorage.getItem('kiwi_temp_host') || 'null'); } catch (e) {}
-    if (temp && temp.room) { becomeHost(temp, false); return; }
-    becomeHost(null, false);
+    if (currentChat) openChat(currentChat); else goHome();
   }
 
   // ----- QR modal (invite more devices into the current room) -----
@@ -1260,7 +1426,7 @@ function boot() {
           var code = jsQR(img.data, img.width, img.height);
           if (code) {
             var info = parseRoomPayload(code.data);
-            if (info) { stopScan(); joinRoom(info); return; }
+            if (info) { stopScan(); $('joinModal').classList.add('hidden'); requestJoin(info); return; }
             $('scanTip').textContent = '识别到二维码，但不是 Kiwi 连接码，继续扫描…';
           }
         }
@@ -1283,7 +1449,8 @@ function boot() {
   $('btnManual').onclick = function () {
     var info = parseRoomPayload($('manualCode').value);
     if (!info) { alert('连接码格式不对'); return; }
-    if (confirm('加入别的设备会离开当前连接，确定加入 ' + info.room + ' 吗？')) joinRoom(info);
+    $('manualCode').value = '';
+    requestJoin(info);
   };
   $('btnRoom').onclick = function () { $('messages').scrollTo({ top: 0, behavior: 'smooth' }); };
   // ----- mobile drawer (sidebar collapses behind the hamburger under 700px) -----
@@ -1291,42 +1458,45 @@ function boot() {
   $('btnDrawer').onclick = function () { document.body.classList.toggle('drawerOpen'); };
   $('drawerBackdrop').onclick = closeDrawer;
   $('btnRegen').onclick = function () { if (confirm('结束当前会话并换新二维码？之前扫过旧码的临时设备将需要重新扫码。')) regenerate(); };
-  $('btnSkipReconnect').onclick = function () { if (autoProbe) autoProbeFail(); };
   $('btnCopyJoinUrl').onclick = function () {
     if (navigator.clipboard) navigator.clipboard.writeText(joinUrl());
     $('btnCopyJoinUrl').textContent = '已复制';
     setTimeout(function () { $('btnCopyJoinUrl').textContent = '复制链接'; }, 1500);
   };
-  $('chkRememberChannel').onchange = function () {
-    rememberChannel = this.checked;
-    if (rememberChannel) {
-      setHostChannel({ room: room, secret: secret });
-      setStatus('已记住此连接：以后打开本页就是同一个二维码');
-    } else {
-      setHostChannel(null);
-      setStatus('已改为临时连接：关掉页面后，下次打开会换新二维码');
+  // ----- 聊天模式：开始页 / 聊天列表 / 加入弹窗 -----
+  $('btnTempLogin').onclick = function () {
+    loginMode = 'temp'; sessionStorage.setItem('kiwi_login_mode', 'temp');
+    enterApp();
+  };
+  $('btnAccountLogin').onclick = function () {
+    if (hasAccount()) {
+      loginMode = 'account'; sessionStorage.setItem('kiwi_login_mode', 'account');
+      enterApp();
+      return;
     }
-    renderHero();
+    profileForAccount = true;
+    $('profileTitle').textContent = '创建永久账号';
+    editSel = { emoji: me.icon, color: me.color, img: me.avatarImg || null };
+    $('devName').value = me.name;
+    buildPicks(); renderAvatarPreview();
+    $('profileModal').classList.remove('hidden');
   };
-  $('chkTrustHost').onchange = function () {
-    if (!guestInfo) return;
-    if (this.checked) {
-      upsertTrustedHost(guestInfo, hostLabelForCurrentRoom());
-      $('btnForgetHost').classList.remove('hidden');
-      setStatus('已信任此设备');
-    } else {
-      removeTrustedHost(guestInfo.room);
-      $('btnForgetHost').classList.add('hidden');
-      setStatus('已取消信任：下次连接需要重新扫码');
-    }
+  $('btnLogout').onclick = function () { sessionStorage.removeItem('kiwi_login_mode'); location.reload(); };
+  $('btnBackHome').onclick = goHome;
+  $('btnBackList').onclick = goHome;
+  $('btnCreateChat').onclick = createChat;
+  $('btnJoinChat').onclick = function () { $('joinModal').classList.remove('hidden'); };
+  $('btnCloseJoin').onclick = function () { $('joinModal').classList.add('hidden'); };
+  $('joinModal').addEventListener('click', function (e) { if (e.target === this) this.classList.add('hidden'); });
+  $('btnJoinScan').onclick = function () { $('joinModal').classList.add('hidden'); startScan(); };
+  $('btnJoinByCode').onclick = function () {
+    var info = parseRoomPayload($('joinCodeInput').value);
+    if (!info) { alert('连接码格式不对'); return; }
+    $('joinCodeInput').value = '';
+    $('joinModal').classList.add('hidden');
+    requestJoin(info);
   };
-  $('btnForgetHost').onclick = function () {
-    if (!guestInfo) return;
-    removeTrustedHost(guestInfo.room);
-    $('chkTrustHost').checked = false;
-    $('btnForgetHost').classList.add('hidden');
-    setStatus('已忘记此设备，下次连接需要重新扫码');
-  };
+  $('btnRenameChat').onclick = renameCurrentChat;
   // ----- profile editor: pencil on the avatar -> change avatar + name -----
   var AVATAR_EMOJIS = ['💻', '📱', '🥝', '🍎', '🐱', '🐶', '🦊', '🐼', '🚀', '⭐', '🎧', '⌚'];
   var editSel = { emoji: null, color: null, img: null };
@@ -1343,12 +1513,14 @@ function boot() {
   }
   $('btnEditProfile').onclick = function () {
     closeDrawer();
+    profileForAccount = false;
+    $('profileTitle').textContent = '更换头像和名字';
     editSel = { emoji: me.icon, color: me.color, img: me.avatarImg || null };
     $('devName').value = me.name;
     buildPicks(); renderAvatarPreview();
     $('profileModal').classList.remove('hidden');
   };
-  $('btnCancelProfile').onclick = function () { $('profileModal').classList.add('hidden'); };
+  $('btnCancelProfile').onclick = function () { profileForAccount = false; $('profileTitle').textContent = '更换头像和名字'; $('profileModal').classList.add('hidden'); };
   $('profileModal').addEventListener('click', function (e) { if (e.target === this) this.classList.add('hidden'); });
   $('avatarFile').addEventListener('change', function () {
     var f = this.files && this.files[0]; this.value = '';
@@ -1375,6 +1547,13 @@ function boot() {
     Object.keys(conns).forEach(function (pid) { var c = conns[pid]; if (c.open) { try { c.send({ kind: 'device-update', device: publicMe() }); } catch (e) {} } });
     if (isHost) hostBroadcastRoster();
     $('profileModal').classList.add('hidden');
+    if (profileForAccount) {
+      profileForAccount = false;
+      $('profileTitle').textContent = '更换头像和名字';
+      try { localStorage.setItem('kiwi_account', JSON.stringify({ createdAt: Date.now() })); } catch (e) {}
+      loginMode = 'account'; sessionStorage.setItem('kiwi_login_mode', 'account');
+      enterApp();
+    }
   };
   $('btnSend').onclick = sendText;
   $('textInput').addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendText(); } });
@@ -1432,8 +1611,7 @@ function boot() {
     if (peer && peer.disconnected && !peer.destroyed) { try { peer.reconnect(); } catch (e) {} }
     setTimeout(function () {
       if (!peer || peer.destroyed) {
-        if (!isHost && guestInfo) { joinRoom(guestInfo); setStatus('页面回到前台，已自动重新连接…'); }
-        else if (isHost) { becomeHostFromStorage(); setStatus('页面回到前台，已自动恢复连接…'); }
+        if (currentChat) { var cc = currentChat; openChat(cc); setStatus('页面回到前台，已自动恢复聊天…'); }
         return;
       }
       if (!isHost && guestInfo && currentHostPeerId && !conns[currentHostPeerId]) {
@@ -1446,18 +1624,17 @@ function boot() {
   // ----- boot -----
   renderSelf(); renderRoster(); restoreOutbox();
   probeRelay(); // 后台自检中转能力，决定连不上时的提示语
+  migrateLegacy();
   var hashInfo = parseJoinFromHash(location.hash);
   if (hashInfo) {
     // Arrived by scanning the QR (system camera opened this page URL).
-    joinRoom(hashInfo);
+    if (!loginMode) { loginMode = 'temp'; sessionStorage.setItem('kiwi_login_mode', 'temp'); }
+    enterApp();
+    requestJoin(hashInfo);
     setStatus('通过扫码打开，正在连接 ' + hashInfo.room + '…');
-  } else if (sessionStorage.getItem('kiwi_skip_autoprobe') === '1') {
-    sessionStorage.removeItem('kiwi_skip_autoprobe');
-    becomeHostFromStorage();
-    renderTrustedCard();
-  } else if (getTrustedHosts().length) {
-    tryAutoReconnect();
+  } else if (loginMode) {
+    enterApp();
   } else {
-    becomeHostFromStorage();
+    showStartScreen();
   }
 }

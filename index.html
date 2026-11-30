@@ -10,14 +10,25 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Kiwi">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Kiwi">
 <title>Kiwi · 猕猴桃-你的文件助手</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🥝</text></svg>">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="screen-start">
 <div id="drawerBackdrop"></div>
+
+<div id="startScreen">
+  <div class="startCard">
+    <div class="startLogo">🥝</div>
+    <div class="startName">Kiwi</div>
+    <div class="startTag">猕猴桃-你的文件助手</div>
+    <p class="startDesc">简易聊天互传，文件大小无限制。</p>
+    <button id="btnTempLogin" class="primary startBtn">临时登录</button>
+    <button id="btnAccountLogin" class="ghost startBtn">创建永久账号</button>
+    <p class="hint startHint">临时登录不需要账号；永久账号保存在本机浏览器里，聊天和记录都在本机。</p>
+  </div>
+</div>
+
 <div id="app">
 
   <aside id="sidebar">
@@ -35,8 +46,10 @@
         <span class="avatarAnchor"><span id="selfAvatar"></span><button id="btnEditProfile" class="pencilBtn" title="更换头像和名字" aria-label="更换头像和名字"><svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75L3 17.25zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg></button></span>
         <span id="selfNameText" class="selfName"></span>
       </div>
+      <div class="selfModeRow"><span id="selfModeTag" class="tag">临时账号</span></div>
     </div>
 
+    <button id="btnBackHome" class="ghost addBtn hidden">← 返回聊天列表</button>
     <button id="btnAddDevice" class="primary addBtn">＋ 添加新设备</button>
 
     <section id="devicePanel" class="sideSection">
@@ -44,14 +57,8 @@
       <ul id="deviceList"></ul>
     </section>
 
-    <section id="trustedCard" class="sideSection hidden">
-      <div class="panelTitle">已信任的设备</div>
-      <ul id="trustedList"></ul>
-      <p class="hint">点「重连」即可连回对方，不用再扫码。前提是对方的 Kiwi 页面正打开着；对方没打开时会显示连不上。</p>
-    </section>
-
     <section id="joinSection" class="sideSection">
-      <div class="panelTitle">加入其他设备</div>
+      <div class="panelTitle">加入其他聊天</div>
       <button id="btnScan" class="ghost scanBtn">📷 扫码加入</button>
       <div class="manualRow">
         <input id="manualCode" placeholder="连接码">
@@ -60,6 +67,7 @@
     </section>
 
     <div class="sideFoot">
+      <button id="btnLogout" class="ghost small">退出登录</button>
       <button id="btnRoom" class="ghost small">回到顶部</button>
       <button id="btnNetDiag" class="ghost small" onclick="location.href='ice-test.html'">网络诊断 / 连接测试</button>
     </div>
@@ -71,22 +79,31 @@
       <span class="mobileBrand">🥝 Kiwi</span>
       <span class="mobileDot"></span>
     </div>
-    <section id="reconnectBar" class="slimBar hidden">
-      <p class="hint" id="reconnectText">正在尝试重连已信任的设备…</p>
-      <button id="btnSkipReconnect" class="ghost small">跳过重连</button>
+
+    <section id="chatHome" class="hidden">
+      <div class="homeHead">
+        <div class="homeTitle">聊天</div>
+        <div class="homeActions">
+          <button id="btnCreateChat" class="primary">＋ 创建聊天</button>
+          <button id="btnJoinChat" class="ghost">加入聊天</button>
+        </div>
+      </div>
+      <ul id="chatList"></ul>
+      <p id="chatListEmpty" class="hint">还没有聊天。点「创建聊天」开一个，或「加入聊天」扫码进入别人的聊天。</p>
     </section>
+
+    <div id="chatBar" class="hidden">
+      <button id="btnBackList" class="ghost small">← 聊天列表</button>
+      <div class="chatBarMain">
+        <div id="chatTitle">群聊</div>
+        <div id="chatMeta"></div>
+      </div>
+      <button id="btnRenameChat" class="ghost small">改名</button>
+    </div>
 
     <section id="joinBanner" class="slimBar hidden">
       <div id="joinBannerText">已连接到对方设备。</div>
-      <label class="switchRow">
-        <input type="checkbox" id="chkTrustHost">
-        <span><b>信任此设备</b></span>
-      </label>
-      <div class="row">
-        <button id="btnForgetHost" class="ghost small danger hidden">取消信任 / 忘记此设备</button>
-      </div>
     </section>
-
 
     <div id="stage">
       <section id="hostHero" class="hidden">
@@ -96,12 +113,8 @@
           <span id="heroJoinUrl" class="joinUrl"></span>
           <button id="btnCopyJoinUrl" class="ghost small">复制链接</button>
         </div>
-        <label class="switchRow">
-          <input type="checkbox" id="chkRememberChannel">
-          <span><b>记住此设备</b></span>
-        </label>
         <div class="row">
-          <button id="btnRegen" class="ghost danger">结束会话并换新二维码</button>
+          <button id="btnRegen" class="ghost danger">换新二维码（旧码失效）</button>
         </div>
         <p class="hint">须在线使用</p>
       </section>
@@ -144,10 +157,22 @@
   </div>
 </div>
 
+<div id="joinModal" class="modal hidden">
+  <div class="card joinCard">
+    <h3>加入聊天</h3>
+    <button id="btnJoinScan" class="ghost scanBtn">📷 扫码加入</button>
+    <div class="manualRow">
+      <input id="joinCodeInput" placeholder="输入连接码">
+      <button id="btnJoinByCode" class="primary">加入</button>
+    </div>
+    <p class="hint">扫码或点链接加入最稳；手动输码时对方需在线。</p>
+    <button id="btnCloseJoin" class="ghost">取消</button>
+  </div>
+</div>
 
 <div id="profileModal" class="modal hidden">
   <div class="card profileCard">
-    <h3>更换头像和名字</h3>
+    <h3 id="profileTitle">更换头像和名字</h3>
     <div id="avatarPreview"></div>
     <div class="pickLabel">选个头像</div>
     <div class="pickRow" id="emojiPicks"></div>
